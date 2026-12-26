@@ -93,7 +93,7 @@ export function buildActionSpec(action, info, { language } = {}) {
   }
 
   if (action === 'open-default') {
-    return psSpec(`Start-Process -LiteralPath '${psEscape(target)}'`);
+    return psSpec(`Start-Process -FilePath '${psEscape(target)}'`);
   }
 
   if (action === 'open-with') {

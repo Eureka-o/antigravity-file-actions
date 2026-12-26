@@ -355,6 +355,9 @@ test('buildActionSpec constructs reliable Windows process specs for spaces and d
     assert.equal(openDefault.command, 'powershell.exe');
     assert.equal(openDefault.options.detached, false);
     assert.equal(openDefault.options.windowsHide, true);
+    const openDefaultScript = decodeEncodedCommand(openDefault.args);
+    assert.match(openDefaultScript, /Start-Process -FilePath '/);
+    assert.doesNotMatch(openDefaultScript, /-LiteralPath/);
 
     const openWith = buildActionSpec('open-with', fileInfo);
     assert.equal(openWith.command, 'rundll32.exe');
