@@ -5,10 +5,20 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extractFilePath, makeRendererSource } from '../sidecars/file-actions/source.mjs';
-import { buildActionSpec, inspectTarget, runAction, safePath } from '../sidecars/file-actions/actions.mjs';
+import {
+  buildActionSpec,
+  clearDefaultAppCache,
+  getExtensionKey,
+  inspectTarget,
+  resolveDefaultAppName,
+  resolveTargetMeta,
+  runAction,
+  safePath,
+} from '../sidecars/file-actions/actions.mjs';
 import {
   MESSAGES,
   detectSystemLanguage,
+  formatOpenDefaultLabel,
   normalizeLanguage,
   parseRegQueryLocale,
 } from '../sidecars/file-actions/i18n.mjs';
@@ -563,7 +573,10 @@ test('renderer auto-detects language, respects overrides, and cleans up listener
 
     menu.querySelector('[data-action="copy-path"]').click();
     assert.equal(sandbox.document.getElementById('agy-file-actions-toast').textContent, MESSAGES.en.toastPathCopied);
-    assert.deepEqual(payloads, [{ action: 'copy-path', path: 'C:\\temp\\report.pdf', language: 'en' }]);
+    assert.deepEqual(payloads, [
+      { action: 'resolve-default-app', path: 'C:\\temp\\report.pdf', requestId: 1 },
+      { action: 'copy-path', path: 'C:\\temp\\report.pdf', language: 'en' },
+    ]);
   }
 
   // 2. Chinese navigator.languages auto-detection
@@ -581,7 +594,10 @@ test('renderer auto-detects language, respects overrides, and cleans up listener
 
     menu.querySelector('[data-action="copy-path"]').click();
     assert.equal(sandbox.document.getElementById('agy-file-actions-toast').textContent, MESSAGES.zh.toastPathCopied);
-    assert.deepEqual(payloads, [{ action: 'copy-path', path: 'C:\\temp\\note.md', language: 'zh' }]);
+    assert.deepEqual(payloads, [
+      { action: 'resolve-default-app', path: 'C:\\temp\\note.md', requestId: 1 },
+      { action: 'copy-path', path: 'C:\\temp\\note.md', language: 'zh' },
+    ]);
   }
 
   // 3. Sidecar-injected language overrides English Chromium, runtime override updates on next open, and dispose removes listeners
@@ -605,4 +621,137 @@ test('renderer auto-detects language, respects overrides, and cleans up listener
     assert.equal(sandbox.docListeners.get('pointerdown').size, 0);
     assert.equal(sandbox.docListeners.get('keydown').size, 0);
   }
+});
+
+test('formatOpenDefaultLabel formats CJK, Latin, English, and fallback names cleanly', () => {
+  assert.equal(formatOpenDefaultLabel('zh', 'Visual Studio Code'), '在 Visual Studio Code 中打开');
+  assert.equal(formatOpenDefaultLabel('zh', 'Word'), '在 Word 中打开');
+  assert.equal(formatOpenDefaultLabel('zh', '记事本'), '在记事本中打开');
+  assert.equal(formatOpenDefaultLabel('zh', ''), '在默认应用中打开');
+  assert.equal(formatOpenDefaultLabel('en', 'Visual Studio Code'), 'Open in Visual Studio Code');
+  assert.equal(formatOpenDefaultLabel('en', ''), 'Open in Default App');
+});
+
+test('open-default label updates live with resolved app name and caches by extension', () => {
+  const payloads = [];
+  const sandbox = createMockDom({ navigator: { language: 'zh-CN', languages: ['zh-CN'] }, intlLocale: 'zh-CN' });
+  sandbox.agyFileActionsV1 = payload => payloads.push(JSON.parse(payload));
+  vm.runInNewContext(makeRendererSource('agyFileActionsV1', { language: 'zh' }), sandbox);
+
+  const openMenu = path => {
+    const target = sandbox.document.createElement('a');
+    target.setAttribute('data-path', path);
+    sandbox.document.body.appendChild(target);
+    sandbox.document.dispatchEvent({
+      type: 'contextmenu',
+      target,
+      clientX: 40,
+      clientY: 60,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    return sandbox.document.getElementById('agy-file-actions-menu');
+  };
+
+  const menu = openMenu('C:\\temp\\notes.md');
+  assert.equal(menu.querySelector('[data-action="open-default"] .agy-action-label').textContent, '在默认应用中打开');
+  assert.equal(payloads.at(-1).action, 'resolve-default-app');
+  const requestId = payloads.at(-1).requestId;
+
+  sandbox.__agyFileActionsSetAppInfo('C:\\temp\\notes.md', 'Visual Studio Code', requestId, false);
+  assert.equal(menu.querySelector('[data-action="open-default"] .agy-action-label').textContent, '在 Visual Studio Code 中打开');
+
+  const countBefore = payloads.length;
+  const menu2 = openMenu('C:\\temp\\other.md');
+  assert.equal(menu2.querySelector('[data-action="open-default"] .agy-action-label').textContent, '在 Visual Studio Code 中打开');
+  assert.equal(payloads.length, countBefore);
+});
+
+test('resolveDefaultAppName caches by extension and skips directories', async () => {
+  clearDefaultAppCache();
+  assert.equal(getExtensionKey('C:\\temp\\report.MD'), '.md');
+  assert.equal(getExtensionKey('C:\\temp\\.hidden'), '');
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy assoc '));
+  try {
+    const file1 = join(dir, 'one.md');
+    const file2 = join(dir, 'two.md');
+    writeFileSync(file1, '# 1\n', 'utf8');
+    writeFileSync(file2, '# 2\n', 'utf8');
+
+    let calls = 0;
+    const mockExec = (_cmd, _args, _opts, cb) => {
+      calls += 1;
+      cb(null, 'Visual Studio Code\r\n');
+    };
+
+    assert.equal(await resolveDefaultAppName(dir, { execFileImpl: mockExec, platform: 'win32' }), '');
+    assert.equal(calls, 0);
+
+    assert.equal(await resolveDefaultAppName(file1, { execFileImpl: mockExec, platform: 'win32' }), 'Visual Studio Code');
+    assert.equal(await resolveDefaultAppName(file2, { execFileImpl: mockExec, platform: 'win32' }), 'Visual Studio Code');
+    assert.equal(calls, 1);
+
+    assert.deepEqual(await resolveTargetMeta(dir, { execFileImpl: mockExec, platform: 'win32' }), {
+      appName: '',
+      isDirectory: true,
+      isFile: false,
+    });
+    assert.deepEqual(await resolveTargetMeta(file1, { execFileImpl: mockExec, platform: 'win32' }), {
+      appName: 'Visual Studio Code',
+      isDirectory: false,
+      isFile: true,
+    });
+    assert.equal(calls, 1);
+  } finally {
+    clearDefaultAppCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('directory targets hide open-default, open-with-menu, and copy-content', () => {
+  const payloads = [];
+  const sandbox = createMockDom({ navigator: { language: 'zh-CN', languages: ['zh-CN'] }, intlLocale: 'zh-CN' });
+  sandbox.agyFileActionsV1 = payload => payloads.push(JSON.parse(payload));
+  vm.runInNewContext(makeRendererSource('agyFileActionsV1', { language: 'zh' }), sandbox);
+
+  const openMenu = path => {
+    const target = sandbox.document.createElement('a');
+    target.setAttribute('data-path', path);
+    sandbox.document.body.appendChild(target);
+    sandbox.document.dispatchEvent({
+      type: 'contextmenu',
+      target,
+      clientX: 40,
+      clientY: 60,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    return sandbox.document.getElementById('agy-file-actions-menu');
+  };
+
+  const dirPath = 'C:\\temp\\my-folder';
+  const menu = openMenu(dirPath);
+  const requestId = payloads.at(-1).requestId;
+  sandbox.__agyFileActionsSetAppInfo(dirPath, '', requestId, true);
+
+  assert.equal(menu.querySelector('[data-action="open-default"]').hidden, true);
+  assert.equal(menu.querySelector('[data-action="open-with-menu"]').hidden, true);
+  assert.equal(menu.querySelector('[data-action="copy-content"]').hidden, true);
+  assert.equal(menu.querySelector('[data-action="reveal"]').hidden, false);
+  assert.equal(menu.querySelector('[data-action="open-file"]').hidden, false);
+  assert.equal(menu.querySelector('[data-action="copy-path"]').hidden, false);
+  assert.equal(menu.querySelector('[data-action="save-as"]').hidden, false);
+
+  const countBefore = payloads.length;
+  const menu2 = openMenu(dirPath);
+  assert.equal(menu2.querySelector('[data-action="open-default"]').hidden, true);
+  assert.equal(menu2.querySelector('[data-action="open-with-menu"]').hidden, true);
+  assert.equal(menu2.querySelector('[data-action="copy-content"]').hidden, true);
+  assert.equal(payloads.length, countBefore);
+
+  const menu3 = openMenu('C:\\temp\\notes.md');
+  assert.equal(menu3.querySelector('[data-action="open-default"]').hidden, false);
+  assert.equal(menu3.querySelector('[data-action="open-with-menu"]').hidden, false);
+  assert.equal(menu3.querySelector('[data-action="copy-content"]').hidden, false);
 });

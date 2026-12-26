@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { makeRendererSource } from './source.mjs';
-import { runAction } from './actions.mjs';
+import { resolveTargetMeta, runAction } from './actions.mjs';
 import { detectSystemLanguage } from './i18n.mjs';
 
 const BINDING = 'agyFileActionsV1';
@@ -99,6 +99,16 @@ async function attach(target) {
       || typeof message.params?.payload !== 'string' || message.params.payload.length > 4096) return;
     try {
       const input = JSON.parse(message.params.payload);
+      if (input.action === 'resolve-default-app') {
+        const reqPath = typeof input.path === 'string' ? input.path : '';
+        const requestId = Number.isInteger(input.requestId) ? input.requestId : 0;
+        resolveTargetMeta(reqPath).then(meta => {
+          if (connection.closed) return;
+          const expr = `window.__agyFileActionsSetAppInfo?.(${JSON.stringify(reqPath)},${JSON.stringify(meta.appName)},${JSON.stringify(requestId)},${JSON.stringify(meta.isDirectory)})`;
+          connection.command('Runtime.evaluate', { expression: expr }).catch(() => {});
+        }).catch(() => {});
+        return;
+      }
       runAction(input.action, input.path, { language: input.language || systemLanguage });
     } catch (error) { console.error(`[file-actions] action payload failed: ${error.name}`); }
   });

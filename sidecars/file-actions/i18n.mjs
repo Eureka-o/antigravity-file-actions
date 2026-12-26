@@ -7,6 +7,8 @@ export const MESSAGES = {
     reveal: '在资源管理器中打开',
     openFile: '在侧边栏中打开',
     openDefault: '在默认应用中打开',
+    openDefaultNamed: '在 {app} 中打开',
+    openDefaultNamedTight: '在{app}中打开',
     openWith: '打开方式',
     chooseApp: '选择其他应用…',
     saveAs: '另存为…',
@@ -24,6 +26,8 @@ export const MESSAGES = {
     reveal: 'Reveal in File Explorer',
     openFile: 'Open in Sidebar',
     openDefault: 'Open in Default App',
+    openDefaultNamed: 'Open in {app}',
+    openDefaultNamedTight: 'Open in {app}',
     openWith: 'Open With',
     chooseApp: 'Choose Another App…',
     saveAs: 'Save As…',
@@ -36,6 +40,21 @@ export const MESSAGES = {
     saveAsAllFiles: 'All files',
   },
 };
+
+/**
+ * Format the "Open in <App>" label for the resolved language.
+ * Kept self-contained because source.mjs serializes it into the renderer page.
+ */
+export function formatOpenDefaultLabel(language, appName, dict = MESSAGES) {
+  const t = dict[language === 'zh' ? 'zh' : 'en'] || dict.en;
+  const name = typeof appName === 'string' ? appName.trim() : '';
+  if (!name) return t.openDefault;
+  const hasLatinEdge = /^[A-Za-z0-9]|[A-Za-z0-9]$/.test(name);
+  const template = language === 'zh' && !hasLatinEdge
+    ? (t.openDefaultNamedTight || t.openDefaultNamed)
+    : t.openDefaultNamed;
+  return template.replace('{app}', name);
+}
 
 const WIN_LANGUAGE_KEYS = [
   ['HKCU\\Control Panel\\Desktop', 'PreferredUILanguages'],

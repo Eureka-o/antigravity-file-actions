@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import { win32 } from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { detectSystemLanguageSync, getMessages } from './i18n.mjs';
 
 export const TEXT_EXTENSIONS = new Set([
@@ -145,6 +145,102 @@ export function buildActionSpec(action, info, { language } = {}) {
   }
 
   return null;
+}
+
+export const DEFAULT_APP_CACHE_TTL_MS = 60_000;
+const defaultAppCache = new Map();
+
+export function getExtensionKey(rawPath) {
+  if (typeof rawPath !== 'string') return '';
+  const cleaned = rawPath.trim().replace(/[\\/]+$/, '');
+  const base = cleaned.split(/[\\/]/).pop() || '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return '';
+  const ext = base.slice(dot).toLowerCase();
+  return /^\.[a-z0-9_+-]{1,32}$/.test(ext) ? ext : '';
+}
+
+export function cleanAppName(raw) {
+  if (typeof raw !== 'string') return '';
+  const name = raw.replace(/[\0\r\n]+/g, ' ').trim();
+  if (!name || name.length > 80) return '';
+  if (/^(?:unknown|pick an app|select an app)$/i.test(name)) return '';
+  return name;
+}
+
+export function buildResolveDefaultAppScript(ext) {
+  const escaped = psEscape(ext);
+  return [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '$code = @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'using System.Text;',
+    'public static class AgyFileAssoc {',
+    '  [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern int AssocQueryStringW(int flags, int str, string pszAssoc, string pszExtra, StringBuilder pszOut, ref uint pcchOut);',
+    '  public static string GetFriendlyName(string ext) {',
+    '    uint len = 0;',
+    '    AssocQueryStringW(0, 4, ext, "open", null, ref len);',
+    '    if (len == 0) return "";',
+    '    var sb = new StringBuilder((int)len);',
+    '    int hr = AssocQueryStringW(0, 4, ext, "open", sb, ref len);',
+    '    return hr == 0 ? sb.ToString() : "";',
+    '  }',
+    '}',
+    '"@',
+    'Add-Type -TypeDefinition $code -ErrorAction Stop | Out-Null',
+    `[Console]::Write([AgyFileAssoc]::GetFriendlyName('${escaped}'))`,
+  ].join('\n');
+}
+
+export function clearDefaultAppCache() {
+  defaultAppCache.clear();
+}
+
+export async function resolveDefaultAppName(rawPath, {
+  execFileImpl = execFile,
+  platform = process.platform,
+  now = Date.now,
+  cacheTtlMs = DEFAULT_APP_CACHE_TTL_MS,
+} = {}) {
+  if (platform !== 'win32') return '';
+  const info = inspectTarget(rawPath);
+  if (!info || !info.isFile) return '';
+  const ext = getExtensionKey(info.path);
+  if (!ext) return '';
+
+  const cached = defaultAppCache.get(ext);
+  if (cached && now() - cached.at < cacheTtlMs) {
+    return cached.name;
+  }
+
+  const script = buildResolveDefaultAppScript(ext);
+  const name = await new Promise(resolve => {
+    try {
+      execFileImpl(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedPowerShell(script)],
+        { windowsHide: true, timeout: 5000, encoding: 'utf8' },
+        (error, stdout) => {
+          resolve(error ? '' : cleanAppName(stdout));
+        }
+      );
+    } catch {
+      resolve('');
+    }
+  });
+
+  defaultAppCache.set(ext, { name, at: now() });
+  return name;
+}
+
+export async function resolveTargetMeta(rawPath, options = {}) {
+  const info = inspectTarget(rawPath);
+  if (!info) return { appName: '', isDirectory: false, isFile: false };
+  if (info.isDirectory) return { appName: '', isDirectory: true, isFile: false };
+  const appName = await resolveDefaultAppName(info.path, options);
+  return { appName, isDirectory: false, isFile: true };
 }
 
 export function runAction(action, rawPath, { spawnImpl = spawn, platform = process.platform, language } = {}) {
