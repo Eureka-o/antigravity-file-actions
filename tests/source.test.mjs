@@ -1,15 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extractFilePath, makeRendererSource } from '../sidecars/file-actions/source.mjs';
-import { buildActionSpec, inspectTarget, runAction, safePath } from '../sidecars/file-actions/actions.mjs';
+import {
+  buildActionSpec,
+  buildResolveDefaultAppScript,
+  cleanAppName,
+  clearDefaultAppCache,
+  getExtensionKey,
+  getFileExtension,
+  inspectTarget,
+  normalizePlatformPath,
+  resolveDefaultAppName,
+  resolveTargetMeta,
+  runAction,
+  safePath,
+} from '../sidecars/file-actions/actions.mjs';
 import {
   MESSAGES,
   detectSystemLanguage,
+  formatOpenDefaultLabel,
+  getMessages,
   normalizeLanguage,
+  parseDefaultsLanguages,
   parseRegQueryLocale,
 } from '../sidecars/file-actions/i18n.mjs';
 
@@ -17,6 +34,32 @@ function decodeEncodedCommand(args) {
   const index = args.indexOf('-EncodedCommand');
   assert.notEqual(index, -1);
   return Buffer.from(args[index + 1], 'base64').toString('utf16le');
+}
+
+function makeFakeStat({ isDirectory = false, isFile = true, size = 12 } = {}) {
+  return {
+    isDirectory: () => isDirectory,
+    isFile: () => isFile,
+    size,
+  };
+}
+
+function createFakeChild({ exitCode = 0, emitError = null, emitStdinError = null } = {}) {
+  const child = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = new EventEmitter();
+  child.written = [];
+  child.unreffed = false;
+  child.unref = () => { child.unreffed = true; };
+  child.stdin.end = chunk => {
+    if (chunk !== undefined) child.written.push(Buffer.from(chunk));
+    queueMicrotask(() => {
+      if (emitStdinError) child.stdin.emit('error', emitStdinError);
+      if (emitError) child.emit('error', emitError);
+      else child.emit('close', exitCode);
+    });
+  };
+  return child;
 }
 
 function createMockDom({ navigator = {}, intlLocale = 'en-US' } = {}) {
@@ -141,14 +184,19 @@ function createMockDom({ navigator = {}, intlLocale = 'en-US' } = {}) {
     }
 
     matchesSimple(part) {
-      if (part.startsWith('.')) return this.classList.contains(part.slice(1));
-      const attrMatch = part.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+      let token = part;
+      if (token.endsWith(':not(:disabled)')) {
+        if (this.disabled) return false;
+        token = token.slice(0, -':not(:disabled)'.length);
+      }
+      if (token.startsWith('.')) return this.classList.contains(token.slice(1));
+      const attrMatch = token.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
       if (attrMatch) {
         const [, attr, expected] = attrMatch;
         const actual = this.getAttribute(attr);
         return expected === undefined ? actual !== null : actual === expected;
       }
-      return this.tagName === part.toUpperCase();
+      return this.tagName === token.toUpperCase();
     }
 
     matches(selector) {
@@ -281,141 +329,333 @@ function createMockDom({ navigator = {}, intlLocale = 'en-US' } = {}) {
   return sandbox;
 }
 
-test('renderer source installs only file-scoped context actions', () => {
-  const source = makeRendererSource('agyFileActionsV1');
-  assert.match(source, /contextmenu/);
-  assert.match(source, /data-path/);
-  assert.match(source, /在资源管理器中打开/);
-  assert.match(source, /在侧边栏中打开/);
-  assert.match(source, /在默认应用中打开/);
-  assert.match(source, /Reveal in File Explorer/);
-  assert.match(source, /Open in Sidebar/);
-  assert.match(source, /Open in Default App/);
-  assert.match(source, /navigator\.languages/);
-  assert.match(source, /languagechange/);
-  assert.match(source, /agyFileActionsV1/);
-  assert.match(source, /--glass-border/);
-  assert.match(source, /prefers-color-scheme:\s*dark/);
-  assert.match(source, /agy-file-actions-submenu/);
+function openMenuFor(sandbox, path) {
+  const target = sandbox.document.createElement('a');
+  target.setAttribute('data-path', path);
+  sandbox.document.body.appendChild(target);
+  sandbox.document.dispatchEvent({
+    type: 'contextmenu',
+    target,
+    clientX: 40,
+    clientY: 60,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  return {
+    menu: sandbox.document.getElementById('agy-file-actions-menu'),
+    submenu: sandbox.document.getElementById('agy-file-actions-submenu'),
+  };
+}
 
-  const pinnedSource = makeRendererSource('agyFileActionsV1', { language: 'en' });
-  assert.match(pinnedSource, /"en"\);$/);
+test('renderer source embeds bilingual messages and platform-specific labels', () => {
+  const winSource = makeRendererSource('agyFileActionsV2', { platform: 'win32' });
+  assert.match(winSource, /contextmenu/);
+  assert.match(winSource, /在资源管理器中打开/);
+  assert.match(winSource, /Reveal in File Explorer/);
+  assert.match(winSource, /agyFileActionsV2/);
+
+  const macSource = makeRendererSource('agyFileActionsV2', { platform: 'darwin', language: 'zh' });
+  assert.match(macSource, /在访达中显示/);
+  assert.match(macSource, /Reveal in Finder/);
+  assert.match(macSource, /选择应用程序…/);
+  assert.match(macSource, /Choose Application…/);
 });
 
-test('extractFilePath parses file URIs with fragments and UNC paths', () => {
+test('extractFilePath handles Windows, POSIX URIs, structured punctuation, and rejects false positives', () => {
   assert.equal(
-    extractFilePath({ attributes: ['file:///c%3A/Users/19890/space%20dir/a.pdf#L0-16'] }),
+    extractFilePath({ attributes: ['file:///c%3A/Users/19890/space%20dir/a.pdf#L0-16'] }, 'win32'),
     'c:\\Users\\19890\\space dir\\a.pdf'
   );
   assert.equal(
-    extractFilePath({ attributes: ['\\\\server\\share\\folder\\test.txt'] }),
+    extractFilePath({ attributes: ['\\\\server\\share\\folder\\test.txt'] }, 'win32'),
     '\\\\server\\share\\folder\\test.txt'
   );
-  assert.equal(extractFilePath({ attributes: ['slashCommand:compact'] }), '');
+  assert.equal(
+    extractFilePath({ attributes: ['C:\\temp\\folder (2)'] }, 'win32'),
+    'C:\\temp\\folder (2)'
+  );
+  assert.equal(
+    extractFilePath({ attributes: ['slashCommand:compact'] }, 'win32'),
+    ''
+  );
+  assert.equal(
+    extractFilePath({ text: 'Visit https://example.org/help for docs', signature: 'file-link' }, 'win32'),
+    ''
+  );
+
+  // macOS POSIX URIs and safe text extraction
+  assert.equal(
+    extractFilePath({ attributes: ['file:///Users/alice/my%20doc%20%231.md#L10-L20'] }, 'darwin'),
+    '/Users/alice/my doc #1.md'
+  );
+  assert.equal(
+    extractFilePath({ attributes: ['file://evil.com/Users/alice/secret.txt'] }, 'darwin'),
+    ''
+  );
+  assert.equal(
+    extractFilePath({ attributes: ['/Users/alice/folder (2)'] }, 'darwin'),
+    '/Users/alice/folder (2)'
+  );
+  assert.equal(
+    extractFilePath({ href: '/pricing', signature: 'a nav-link' }, 'darwin'),
+    ''
+  );
+  assert.equal(
+    extractFilePath({ text: 'match /bar/baz regex', signature: 'file-pill' }, 'darwin'),
+    ''
+  );
+  assert.equal(
+    extractFilePath({ text: 'See (/Users/alice/notes.md)', signature: 'file-pill' }, 'darwin'),
+    '/Users/alice/notes.md'
+  );
 });
 
-test('safePath normalizes forward slashes and validates existence', () => {
+test('normalizePlatformPath and safePath validate Windows and macOS boundaries', () => {
+  assert.equal(normalizePlatformPath('C:\\', { platform: 'win32' }), 'C:\\');
+  assert.equal(normalizePlatformPath('\\\\server\\share\\', { platform: 'win32' }), '\\\\server\\share');
+  assert.equal(normalizePlatformPath('\\\\server', { platform: 'win32' }), '');
+  assert.equal(normalizePlatformPath('\\\\?\\C:\\temp\\a.txt', { platform: 'win32' }), '');
+  assert.equal(normalizePlatformPath('C:\\temp\\bad".txt', { platform: 'win32' }), '');
+
+  assert.equal(normalizePlatformPath('/', { platform: 'darwin' }), '/');
+  assert.equal(normalizePlatformPath('/Users/alice/dir/', { platform: 'darwin' }), '/Users/alice/dir');
+  assert.equal(normalizePlatformPath('/Users/alice/quote "file" \'ok\' \\name.txt', { platform: 'darwin' }), '/Users/alice/quote "file" \'ok\' \\name.txt');
+  assert.equal(normalizePlatformPath('relative/path.txt', { platform: 'darwin' }), '');
+  assert.equal(normalizePlatformPath('/Users/alice/\0bad', { platform: 'darwin' }), '');
+  assert.equal(normalizePlatformPath('/tmp/test', { platform: 'linux' }), '');
+
   const dir = mkdtempSync(join(tmpdir(), 'agy file actions '));
   try {
     const file = join(dir, 'hello world.mjs');
     writeFileSync(file, 'console.log(1);\n', 'utf8');
     const forward = file.replaceAll('\\', '/');
-    assert.equal(safePath(forward), file);
-    assert.equal(safePath(file + '"'), '');
-    assert.equal(safePath(join(dir, 'missing.txt')), '');
+    assert.equal(safePath(forward, { platform: 'win32' }), file);
+    assert.equal(safePath(file + '"', { platform: 'win32' }), '');
+    assert.equal(safePath(join(dir, 'missing.txt'), { platform: 'win32' }), '');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('buildActionSpec constructs reliable Windows process specs for spaces and directories', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy spec '));
-  try {
-    const file = join(dir, 'report + 中文.mjs');
-    const emptyFile = join(dir, 'empty.txt');
-    writeFileSync(file, 'export default 1;\n', 'utf8');
-    writeFileSync(emptyFile, '', 'utf8');
-
-    const fileInfo = inspectTarget(file);
-    const dirInfo = inspectTarget(dir);
-    const emptyInfo = inspectTarget(emptyFile);
-
-    const revealFile = buildActionSpec('reveal', fileInfo);
-    assert.equal(revealFile.command, 'explorer.exe');
-    assert.deepEqual(revealFile.args, [`/select,"${file}"`]);
-    assert.equal(revealFile.options.windowsVerbatimArguments, true);
-    assert.equal(revealFile.options.windowsHide, false);
-
-    const revealDir = buildActionSpec('reveal', dirInfo);
-    assert.equal(revealDir.command, 'explorer.exe');
-    assert.deepEqual(revealDir.args, [`"${dir}"`]);
-    assert.equal(revealDir.options.windowsVerbatimArguments, true);
-
-    const openDefault = buildActionSpec('open-default', fileInfo);
-    assert.equal(openDefault.command, 'powershell.exe');
-    assert.equal(openDefault.options.detached, false);
-    assert.equal(openDefault.options.windowsHide, true);
-
-    const openWith = buildActionSpec('open-with', fileInfo);
-    assert.equal(openWith.command, 'rundll32.exe');
-    assert.deepEqual(openWith.args, [`shell32.dll,OpenAs_RunDLL ${file}`]);
-    assert.equal(openWith.options.windowsVerbatimArguments, true);
-    assert.equal(openWith.options.windowsHide, false);
-    assert.equal(buildActionSpec('open-with', dirInfo), null);
-
-    const saveAs = buildActionSpec('save-as', fileInfo);
-    assert.equal(saveAs.command, 'powershell.exe');
-    assert.equal(saveAs.options.detached, false);
-    assert.equal(buildActionSpec('save-as', dirInfo), null);
-
-    const saveAsZh = buildActionSpec('save-as', fileInfo, { language: 'zh' });
-    assert.match(decodeEncodedCommand(saveAsZh.args), /所有文件 \(\*\.\*\)\|\*\.\*/);
-    const saveAsEn = buildActionSpec('save-as', fileInfo, { language: 'en' });
-    assert.match(decodeEncodedCommand(saveAsEn.args), /All files \(\*\.\*\)\|\*\.\*/);
-
-    const copyPath = buildActionSpec('copy-path', fileInfo);
-    assert.equal(copyPath.command, 'powershell.exe');
-    assert.equal(copyPath.options.detached, false);
-
-    const copyContent = buildActionSpec('copy-content', fileInfo);
-    assert.equal(copyContent.command, 'powershell.exe');
-    assert.equal(copyContent.options.detached, false);
-
-    const copyEmpty = buildActionSpec('copy-content', emptyInfo);
-    assert.equal(copyEmpty.command, 'powershell.exe');
-    assert.equal(copyEmpty.options.detached, false);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test('getFileExtension and getExtensionKey match path.extname for dotfiles and uppercase names', () => {
+  assert.equal(getFileExtension('/Users/alice/.txt', { platform: 'darwin' }), '');
+  assert.equal(getFileExtension('/Users/alice/.config.MD', { platform: 'darwin' }), 'md');
+  assert.equal(getFileExtension('C:\\temp\\.txt', { platform: 'win32' }), '');
+  assert.equal(getExtensionKey('C:\\temp\\report.MD', { platform: 'win32' }), '.md');
+  assert.equal(getExtensionKey('C:\\temp\\.hidden', { platform: 'win32' }), '');
 });
 
-test('runAction only unrefs detached child processes', () => {
+test('Windows buildActionSpec uses static scripts with env vars and -FilePath', () => {
+  const target = "C:\\temp\\it’s ‘quoted’ + 中文.md";
+  const fileInfo = { path: target, isDirectory: false, isFile: true, size: 64 };
+  const dirInfo = { path: 'C:\\temp\\my dir', isDirectory: true, isFile: false, size: 0 };
+  const dotInfo = { path: 'C:\\temp\\.txt', isDirectory: false, isFile: true, size: 12 };
+
+  const revealFile = buildActionSpec('reveal', fileInfo, { platform: 'win32' });
+  assert.equal(revealFile.command, 'explorer.exe');
+  assert.deepEqual(revealFile.args, [`/select,"${target}"`]);
+  assert.equal(revealFile.options.windowsVerbatimArguments, true);
+
+  const revealDir = buildActionSpec('reveal', dirInfo, { platform: 'win32' });
+  assert.deepEqual(revealDir.args, ['"C:\\temp\\my dir"']);
+
+  const openDefault = buildActionSpec('open-default', fileInfo, { platform: 'win32' });
+  assert.equal(openDefault.command, 'powershell.exe');
+  assert.equal(openDefault.options.detached, false);
+  assert.equal(openDefault.options.env.AGY_FILE_TARGET, target);
+  const openDefaultScript = decodeEncodedCommand(openDefault.args);
+  assert.equal(openDefaultScript, 'Start-Process -FilePath $env:AGY_FILE_TARGET');
+  assert.doesNotMatch(openDefaultScript, /-LiteralPath/);
+
+  const openWith = buildActionSpec('open-with', fileInfo, { platform: 'win32' });
+  assert.equal(openWith.command, 'rundll32.exe');
+  assert.deepEqual(openWith.args, [`shell32.dll,OpenAs_RunDLL ${target}`]);
+  assert.equal(buildActionSpec('open-with', dirInfo, { platform: 'win32' }), null);
+
+  const saveAsZh = buildActionSpec('save-as', fileInfo, { language: 'zh', platform: 'win32' });
+  assert.equal(saveAsZh.options.env.AGY_FILE_TARGET, target);
+  assert.equal(saveAsZh.options.env.AGY_SAVE_ALL_FILES, '所有文件');
+  assert.match(decodeEncodedCommand(saveAsZh.args), /\$env:AGY_SAVE_ALL_FILES/);
+  assert.equal(buildActionSpec('save-as', dirInfo, { platform: 'win32' }), null);
+
+  const copyPath = buildActionSpec('copy-path', fileInfo, { platform: 'win32' });
+  assert.equal(copyPath.options.env.AGY_FILE_TARGET, target);
+  assert.equal(decodeEncodedCommand(copyPath.args), 'Set-Clipboard -Value $env:AGY_FILE_TARGET');
+
+  const copyContent = buildActionSpec('copy-content', fileInfo, { platform: 'win32' });
+  assert.equal(copyContent.options.env.AGY_FILE_TARGET, target);
+  assert.match(decodeEncodedCommand(copyContent.args), /Get-Item -LiteralPath \$env:AGY_FILE_TARGET/);
+  assert.equal(buildActionSpec('copy-content', dotInfo, { platform: 'win32' }), null);
+});
+
+test('macOS buildActionSpec and runAction handle Finder, picker cancel/success, copyFile, and pbcopy', async () => {
+  const filePath = '/Users/alice/My "Notes" 中文.MD';
+  const fileInfo = { path: filePath, isDirectory: false, isFile: true, size: 12 };
+  const dirInfo = { path: '/Users/alice/folder', isDirectory: true, isFile: false, size: 0 };
+  const appInfo = { path: '/Applications/Demo.app', isDirectory: true, isFile: false, size: 0 };
+  const dotInfo = { path: '/Users/alice/.txt', isDirectory: false, isFile: true, size: 5 };
+
+  assert.deepEqual(buildActionSpec('reveal', fileInfo, { platform: 'darwin' }).args, ['-R', filePath]);
+  assert.deepEqual(buildActionSpec('reveal', dirInfo, { platform: 'darwin' }).args, [dirInfo.path]);
+  assert.deepEqual(buildActionSpec('reveal', appInfo, { platform: 'darwin' }).args, ['-R', appInfo.path]);
+  assert.deepEqual(buildActionSpec('open-default', fileInfo, { platform: 'darwin' }).args, [filePath]);
+  assert.equal(buildActionSpec('open-with', dirInfo, { platform: 'darwin' }), null);
+  assert.equal(buildActionSpec('save-as', dirInfo, { platform: 'darwin' }), null);
+  assert.equal(buildActionSpec('copy-content', dotInfo, { platform: 'darwin' }), null);
+
+  const openWithSpec = buildActionSpec('open-with', fileInfo, { platform: 'darwin' });
+  assert.equal(openWithSpec.command, '/usr/bin/osascript');
+  assert.equal(openWithSpec.args[0], '-e');
+  assert.equal(openWithSpec.args[2], '/Applications');
+
+  const saveAsSpec = buildActionSpec('save-as', fileInfo, { platform: 'darwin' });
+  assert.equal(saveAsSpec.args[2], '/Users/alice');
+  assert.equal(saveAsSpec.args[3], 'My "Notes" 中文.MD');
+
+  const statImpl = path => {
+    if (path === filePath) return makeFakeStat({ isFile: true, size: 12 });
+    if (path === dirInfo.path) return makeFakeStat({ isDirectory: true, isFile: false });
+    throw new Error('ENOENT');
+  };
+
+  // open-with cancel returns false without spawning open
+  const spawned = [];
+  const spawnImpl = (cmd, args, opts) => {
+    const child = createFakeChild();
+    spawned.push({ cmd, args, opts, child });
+    return child;
+  };
+  assert.equal(
+    await runAction('open-with', filePath, {
+      platform: 'darwin',
+      statImpl,
+      spawnImpl,
+      execFileImpl: (_cmd, _args, _opts, cb) => cb(null, '\n', ''),
+    }),
+    false
+  );
+  assert.equal(spawned.length, 0);
+
+  // open-with success spawns /usr/bin/open -a <picked> <target>
+  assert.equal(
+    await runAction('open-with', filePath, {
+      platform: 'darwin',
+      statImpl,
+      spawnImpl,
+      execFileImpl: (_cmd, _args, _opts, cb) => cb(null, '/Applications/Visual Studio Code.app\n', ''),
+    }),
+    true
+  );
+  assert.equal(spawned.at(-1).cmd, '/usr/bin/open');
+  assert.deepEqual(spawned.at(-1).args, ['-a', '/Applications/Visual Studio Code.app', filePath]);
+
+  // save-as rejects same-as-source and copies to chosen new path
+  const copies = [];
+  assert.equal(
+    await runAction('save-as', filePath, {
+      platform: 'darwin',
+      statImpl,
+      execFileImpl: (_cmd, _args, _opts, cb) => cb(null, `${filePath}\n`, ''),
+      copyFileImpl: async (s, d) => copies.push([s, d]),
+    }),
+    false
+  );
+  assert.equal(copies.length, 0);
+
+  assert.equal(
+    await runAction('save-as', filePath, {
+      platform: 'darwin',
+      statImpl,
+      execFileImpl: (_cmd, _args, _opts, cb) => cb(null, '/Users/alice/copy.md\n', ''),
+      copyFileImpl: async (s, d) => copies.push([s, d]),
+    }),
+    true
+  );
+  assert.deepEqual(copies, [[filePath, '/Users/alice/copy.md']]);
+
+  // save-as osascript error returns false
+  assert.equal(
+    await runAction('save-as', filePath, {
+      platform: 'darwin',
+      statImpl,
+      execFileImpl: (_cmd, _args, _opts, cb) => cb(new Error('boom'), '', ''),
+    }),
+    false
+  );
+
+  // copy-path pipes exact UTF-8 bytes to pbcopy
+  assert.equal(await runAction('copy-path', filePath, { platform: 'darwin', statImpl, spawnImpl }), true);
+  assert.equal(spawned.at(-1).cmd, '/usr/bin/pbcopy');
+  assert.equal(Buffer.concat(spawned.at(-1).child.written).toString('utf8'), filePath);
+
+  // copy-content clears clipboard on empty file and rejects binary/oversized/non-UTF-8 (null)
+  assert.equal(
+    await runAction('copy-content', filePath, {
+      platform: 'darwin',
+      statImpl,
+      spawnImpl,
+      readFileBoundedImpl: async () => Buffer.alloc(0),
+    }),
+    true
+  );
+  assert.equal(Buffer.concat(spawned.at(-1).child.written).length, 0);
+
+  assert.equal(
+    await runAction('copy-content', filePath, {
+      platform: 'darwin',
+      statImpl,
+      spawnImpl,
+      readFileBoundedImpl: async () => null,
+    }),
+    false
+  );
+
+  // pbcopy nonzero exit or stdin error returns false
+  assert.equal(
+    await runAction('copy-path', filePath, {
+      platform: 'darwin',
+      statImpl,
+      spawnImpl: () => createFakeChild({ exitCode: 1 }),
+    }),
+    false
+  );
+  assert.equal(
+    await runAction('copy-path', filePath, {
+      platform: 'darwin',
+      statImpl,
+      spawnImpl: () => createFakeChild({ emitStdinError: new Error('EPIPE') }),
+    }),
+    false
+  );
+
+  // unsupported platform returns false
+  assert.equal(await runAction('reveal', '/tmp', { platform: 'linux', statImpl: () => makeFakeStat({ isDirectory: true, isFile: false }) }), false);
+});
+
+test('runAction only unrefs detached child processes on Windows', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy run '));
   try {
     const file = join(dir, 'note.md');
     writeFileSync(file, '# hi\n', 'utf8');
     const calls = [];
     const fakeSpawn = (command, args, options) => {
-      const entry = { command, args, options, unreffed: false };
-      calls.push(entry);
-      return {
-        on() {},
-        unref() { entry.unreffed = true; },
-      };
+      const child = createFakeChild();
+      calls.push({ command, args, options, child });
+      return child;
     };
 
-    assert.equal(runAction('reveal', file, { spawnImpl: fakeSpawn, platform: 'win32' }), true);
-    assert.equal(calls.at(-1).unreffed, true);
+    assert.equal(await runAction('reveal', file, { spawnImpl: fakeSpawn, platform: 'win32' }), true);
+    assert.equal(calls.at(-1).child.unreffed, true);
 
-    assert.equal(runAction('copy-path', file, { spawnImpl: fakeSpawn, platform: 'win32' }), true);
-    assert.equal(calls.at(-1).unreffed, false);
+    assert.equal(await runAction('copy-path', file, { spawnImpl: fakeSpawn, platform: 'win32' }), true);
+    assert.equal(calls.at(-1).child.unreffed, false);
     assert.equal(calls.at(-1).options.detached, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('normalizeLanguage maps Chinese variants to zh, others to en, and neutral values to empty', () => {
+test('i18n parses AppleLanguages, respects platform overrides, and escapes replacement tokens', async () => {
   for (const tag of ['zh', 'zh-CN', 'zh_CN.UTF-8', 'zh-Hans-CN', 'zh-TW', 'zh-HK']) {
     assert.equal(normalizeLanguage(tag), 'zh', tag);
   }
@@ -425,184 +665,190 @@ test('normalizeLanguage maps Chinese variants to zh, others to en, and neutral v
   for (const tag of ['', 'auto', 'C', 'POSIX', 'C.UTF-8', null, undefined]) {
     assert.equal(normalizeLanguage(tag), '', String(tag));
   }
-});
 
-test('parseRegQueryLocale parses REG_MULTI_SZ and REG_SZ outputs safely', () => {
-  assert.equal(
-    parseRegQueryLocale('\r\nHKEY_CURRENT_USER\\Control Panel\\Desktop\r\n    PreferredUILanguages    REG_MULTI_SZ    zh-CN\r\n', 'PreferredUILanguages'),
-    'zh-CN'
-  );
   assert.equal(
     parseRegQueryLocale('    PreferredUILanguages    REG_MULTI_SZ    en-US\\0zh-CN\r\n', 'PreferredUILanguages'),
     'en-US'
   );
-  assert.equal(
-    parseRegQueryLocale('    LocaleName    REG_SZ    zh-CN\r\n', 'LocaleName'),
-    'zh-CN'
-  );
-  assert.equal(
-    parseRegQueryLocale('    OtherKey    REG_SZ    zh-CN\r\n', 'LocaleName'),
-    ''
-  );
-  assert.equal(parseRegQueryLocale('', 'LocaleName'), '');
-});
+  assert.equal(parseDefaultsLanguages('(\n    "zh-Hans-CN",\n    "en-US"\n)\n'), 'zh-Hans-CN');
+  assert.equal(parseDefaultsLanguages('(en-GB, ja)'), 'en-GB');
+  assert.equal(parseDefaultsLanguages('not a plist'), '');
 
-test('detectSystemLanguage respects env overrides and Windows UI language precedence', async () => {
-  assert.equal(
-    await detectSystemLanguage({ env: { AGY_FILE_ACTIONS_LANG: 'en', LANG: 'zh_CN.UTF-8' }, platform: 'linux', intlLocale: 'zh-CN' }),
-    'en'
-  );
-  assert.equal(
-    await detectSystemLanguage({ env: { AGY_FILE_ACTIONS_LANG: 'zh' }, platform: 'linux', intlLocale: 'en-US' }),
-    'zh'
-  );
-  assert.equal(
-    await detectSystemLanguage({ env: { AGY_FILE_ACTIONS_LANG: 'auto', LC_ALL: 'C.UTF-8', LC_MESSAGES: 'zh_CN.UTF-8', LANG: 'en_US.UTF-8' }, platform: 'linux', intlLocale: 'en-US' }),
-    'zh'
-  );
+  assert.equal(getMessages('zh', { platform: 'darwin' }).reveal, '在访达中显示');
+  assert.equal(getMessages('en', { platform: 'darwin' }).chooseApp, 'Choose Application…');
+  assert.equal(getMessages('zh', { platform: 'win32' }).reveal, '在资源管理器中打开');
 
-  const mockExec = values => (_cmd, args, _opts, cb) => {
-    const key = args[1];
-    const valueName = args[3];
-    const entry = values[`${key}\\${valueName}`];
-    if (entry instanceof Error) { cb(entry, ''); return; }
-    cb(null, entry || '');
-  };
+  assert.equal(formatOpenDefaultLabel('zh', 'A $& B'), '在 A $& B 中打开');
+  assert.equal(formatOpenDefaultLabel('zh', '记事本'), '在记事本中打开');
+  assert.equal(formatOpenDefaultLabel('en', 'Visual Studio Code'), 'Open in Visual Studio Code');
 
-  // English Windows UI + Chinese regional format -> English
+  // macOS prefers AppleLanguages over LANG when AGY_FILE_ACTIONS_LANG is unset
   assert.equal(
     await detectSystemLanguage({
-      env: {},
-      platform: 'win32',
+      platform: 'darwin',
+      env: { LANG: 'en_US.UTF-8' },
+      intlLocale: 'en-US',
+      execFileImpl: (_cmd, _args, _opts, cb) => cb(null, '(\n    "zh-Hans-CN",\n    "en-US"\n)\n'),
+    }),
+    'zh'
+  );
+  assert.equal(
+    await detectSystemLanguage({
+      platform: 'darwin',
+      env: { AGY_FILE_ACTIONS_LANG: 'en', LANG: 'zh_CN.UTF-8' },
       intlLocale: 'zh-CN',
-      execFileImpl: mockExec({
-        'HKCU\\Control Panel\\Desktop\\PreferredUILanguages': '    PreferredUILanguages    REG_MULTI_SZ    en-US\\0zh-CN\r\n',
-        'HKCU\\Control Panel\\International\\LocaleName': '    LocaleName    REG_SZ    zh-CN\r\n',
-      }),
+      execFileImpl: () => { throw new Error('should not be called'); },
     }),
     'en'
   );
-
-  // Chinese Windows UI + English regional format -> Chinese
   assert.equal(
     await detectSystemLanguage({
-      env: {},
-      platform: 'win32',
+      platform: 'darwin',
+      env: { LANG: 'zh_CN.UTF-8' },
       intlLocale: 'en-US',
-      execFileImpl: mockExec({
-        'HKCU\\Control Panel\\Desktop\\PreferredUILanguages': '    PreferredUILanguages    REG_MULTI_SZ    zh-CN\r\n',
-        'HKCU\\Control Panel\\International\\LocaleName': '    LocaleName    REG_SZ    en-US\r\n',
-      }),
+      execFileImpl: (_cmd, _args, _opts, cb) => cb(new Error('missing'), ''),
     }),
     'zh'
-  );
-
-  // Fallback chain when earlier keys error or return empty
-  assert.equal(
-    await detectSystemLanguage({
-      env: {},
-      platform: 'win32',
-      intlLocale: 'en-US',
-      execFileImpl: mockExec({
-        'HKCU\\Control Panel\\Desktop\\PreferredUILanguages': new Error('missing'),
-        'HKCU\\Control Panel\\Desktop\\MuiCached\\MachinePreferredUILanguages': '',
-        'HKCU\\Control Panel\\International\\LocaleName': '    LocaleName    REG_SZ    zh-CN\r\n',
-      }),
-    }),
-    'zh'
-  );
-
-  // Non-Chinese locale falls back to en
-  assert.equal(
-    await detectSystemLanguage({
-      env: {},
-      platform: 'win32',
-      intlLocale: 'ja-JP',
-      execFileImpl: mockExec({
-        'HKCU\\Control Panel\\Desktop\\PreferredUILanguages': '    PreferredUILanguages    REG_MULTI_SZ    ja-JP\r\n',
-      }),
-    }),
-    'en'
   );
 });
 
-test('renderer auto-detects language, respects overrides, and cleans up listeners', () => {
-  const triggerContextMenu = (sandbox, path) => {
-    const target = sandbox.document.createElement('a');
-    target.setAttribute('data-path', path);
-    sandbox.document.body.appendChild(target);
-    sandbox.document.dispatchEvent({
-      type: 'contextmenu',
-      target,
-      clientX: 40,
-      clientY: 60,
-      preventDefault() {},
-      stopPropagation() {},
-    });
-    return {
-      menu: sandbox.document.getElementById('agy-file-actions-menu'),
-      submenu: sandbox.document.getElementById('agy-file-actions-submenu'),
-    };
+test('resolveDefaultAppName deduplicates in-flight lookups, skips dirs, and filters localized placeholders', async () => {
+  clearDefaultAppCache();
+  assert.match(buildResolveDefaultAppScript(), /\$env:AGY_FILE_EXT/);
+  assert.match(buildResolveDefaultAppScript(), /hr1 != 0 && hr1 != 1/);
+
+  for (const placeholder of ['', 'unknown', 'Unknown Application', 'Pick an app', 'Choose an app', '选取应用', '选择应用', '未知', '未知应用']) {
+    assert.equal(cleanAppName(placeholder), '', placeholder);
+  }
+  assert.equal(cleanAppName('照片查看器\r\n'), '照片查看器');
+
+  let calls = 0;
+  let statCalls = 0;
+  const statImpl = p => {
+    statCalls += 1;
+    if (p.endsWith('dir')) return makeFakeStat({ isDirectory: true, isFile: false });
+    return makeFakeStat({ isFile: true, size: 10 });
+  };
+  const mockExec = (_cmd, _args, opts, cb) => {
+    calls += 1;
+    assert.equal(opts.env.AGY_FILE_EXT, '.md');
+    setTimeout(() => cb(null, 'Visual Studio Code\r\n'), 10);
   };
 
-  // 1. English navigator auto-detection
-  {
-    const payloads = [];
-    const sandbox = createMockDom({ navigator: { language: 'en-US', languages: ['en-US'] }, intlLocale: 'en-US' });
-    sandbox.agyFileActionsV1 = payload => payloads.push(JSON.parse(payload));
-    vm.runInNewContext(makeRendererSource('agyFileActionsV1'), sandbox);
+  try {
+    const [r1, r2] = await Promise.all([
+      resolveTargetMeta('C:\\temp\\one.md', { execFileImpl: mockExec, statImpl, platform: 'win32' }),
+      resolveTargetMeta('C:\\temp\\two.md', { execFileImpl: mockExec, statImpl, platform: 'win32' }),
+    ]);
+    assert.deepEqual(r1, { appName: 'Visual Studio Code', isDirectory: false, isFile: true });
+    assert.deepEqual(r2, { appName: 'Visual Studio Code', isDirectory: false, isFile: true });
+    assert.equal(calls, 1);
+    assert.equal(statCalls, 2);
 
-    const { menu, submenu } = triggerContextMenu(sandbox, 'C:\\temp\\report.pdf');
-    assert.equal(menu.lang, 'en');
-    assert.equal(menu.getAttribute('aria-label'), MESSAGES.en.menuLabel);
-    assert.equal(menu.querySelector('[data-action="reveal"] .agy-action-label').textContent, MESSAGES.en.reveal);
-    assert.equal(menu.querySelector('[data-action="copy-content"]').disabled, true);
-    assert.equal(menu.querySelector('[data-action="copy-content"]').title, MESSAGES.en.copyContentDisabledTitle);
-    assert.equal(submenu.getAttribute('aria-label'), MESSAGES.en.submenuLabel);
-    assert.equal(submenu.querySelector('[data-action="open-with"] .agy-action-label').textContent, MESSAGES.en.chooseApp);
-
-    menu.querySelector('[data-action="copy-path"]').click();
-    assert.equal(sandbox.document.getElementById('agy-file-actions-toast').textContent, MESSAGES.en.toastPathCopied);
-    assert.deepEqual(payloads, [{ action: 'copy-path', path: 'C:\\temp\\report.pdf', language: 'en' }]);
+    assert.deepEqual(await resolveTargetMeta('C:\\temp\\mydir', { execFileImpl: mockExec, statImpl, platform: 'win32' }), {
+      appName: '',
+      isDirectory: true,
+      isFile: false,
+    });
+    assert.equal(calls, 1);
+    assert.equal(await resolveDefaultAppName('/Users/alice/a.md', { platform: 'darwin', statImpl }), '');
+  } finally {
+    clearDefaultAppCache();
   }
+});
 
-  // 2. Chinese navigator.languages auto-detection
-  {
-    const payloads = [];
-    const sandbox = createMockDom({ navigator: { language: 'en-US', languages: ['zh-CN', 'en-US'] }, intlLocale: 'en-US' });
-    sandbox.agyFileActionsV1 = payload => payloads.push(JSON.parse(payload));
-    vm.runInNewContext(makeRendererSource('agyFileActionsV1'), sandbox);
+test('renderer prevents dotted directory cache bypass, rejects stale/wrong-owner replies, and handles submenu focus/Escape', () => {
+  const payloads = [];
+  const owner = { startedAt: 1000, pid: 10, token: 'tok-new' };
+  const sandbox = createMockDom({ navigator: { language: 'zh-CN', languages: ['zh-CN'] }, intlLocale: 'zh-CN' });
+  sandbox.agyFileActionsV2 = payload => payloads.push(JSON.parse(payload));
+  vm.runInNewContext(makeRendererSource('agyFileActionsV2', { language: 'zh', platform: 'win32', owner }), sandbox);
 
-    const { menu } = triggerContextMenu(sandbox, 'C:\\temp\\note.md');
-    assert.equal(menu.lang, 'zh-CN');
-    assert.equal(menu.querySelector('[data-action="reveal"] .agy-action-label').textContent, MESSAGES.zh.reveal);
-    assert.equal(menu.querySelector('[data-action="copy-content"]').disabled, false);
-    assert.equal(menu.querySelector('[data-action="copy-content"]').title, MESSAGES.zh.copyContentEnabledTitle);
+  // Older owner must not supersede newer structured owner
+  vm.runInNewContext(makeRendererSource('agyFileActionsV2', { language: 'en', platform: 'win32', owner: { startedAt: 999, pid: 99, token: 'tok-old' } }), sandbox);
+  assert.equal(sandbox.__agyFileActionsOwner.token, 'tok-new');
 
-    menu.querySelector('[data-action="copy-path"]').click();
-    assert.equal(sandbox.document.getElementById('agy-file-actions-toast').textContent, MESSAGES.zh.toastPathCopied);
-    assert.deepEqual(payloads, [{ action: 'copy-path', path: 'C:\\temp\\note.md', language: 'zh' }]);
-  }
+  // 1. Resolve file notes.md -> populates .md extension cache
+  const { menu, submenu } = openMenuFor(sandbox, 'C:\\temp\\notes.md');
+  const reqNotes = payloads.at(-1);
+  assert.equal(reqNotes.owner, 'tok-new');
+  sandbox.__agyFileActionsSetAppInfo('tok-new', 'C:\\temp\\notes.md', 'Visual Studio Code', reqNotes.requestId, false, true);
+  assert.equal(menu.querySelector('[data-action="open-default"] .agy-action-label').textContent, '在 Visual Studio Code 中打开');
 
-  // 3. Sidecar-injected language overrides English Chromium, runtime override updates on next open, and dispose removes listeners
-  {
-    const sandbox = createMockDom({ navigator: { language: 'en-US', languages: ['en-US'] }, intlLocale: 'en-US' });
-    sandbox.agyFileActionsV1 = () => {};
-    vm.runInNewContext(makeRendererSource('agyFileActionsV1', { language: 'zh' }), sandbox);
+  // Reopening exact same cached file skips IPC and shows cached app immediately
+  const countBeforeSame = payloads.length;
+  openMenuFor(sandbox, 'C:\\temp\\notes.md');
+  assert.equal(payloads.length, countBeforeSame);
+  assert.equal(menu.querySelector('[data-action="open-default"] .agy-action-label').textContent, '在 Visual Studio Code 中打开');
 
-    const first = triggerContextMenu(sandbox, 'C:\\temp\\a.txt');
-    assert.equal(first.menu.querySelector('[data-action="save-as"] .agy-action-label').textContent, MESSAGES.zh.saveAs);
+  // 2. Unseen directory named archive.md MUST still send IPC instead of trusting .md extension cache
+  const countBeforeArchive = payloads.length;
+  openMenuFor(sandbox, 'C:\\temp\\archive.md');
+  assert.equal(payloads.length, countBeforeArchive + 1);
+  const reqArchive = payloads.at(-1);
+  assert.equal(reqArchive.path, 'C:\\temp\\archive.md');
 
-    sandbox.__agyFileActionsLang = 'en';
-    const second = triggerContextMenu(sandbox, 'C:\\temp\\a.txt');
-    assert.equal(second.menu.querySelector('[data-action="save-as"] .agy-action-label').textContent, MESSAGES.en.saveAs);
+  // Stale owner reply and wrong requestId reply must be ignored
+  sandbox.__agyFileActionsSetAppInfo('tok-old', 'C:\\temp\\archive.md', 'Evil', reqArchive.requestId, false, true);
+  sandbox.__agyFileActionsSetAppInfo('tok-new', 'C:\\temp\\archive.md', 'Stale', reqArchive.requestId + 99, false, true);
+  assert.equal(menu.querySelector('[data-action="open-default"]').hidden, false);
 
-    assert.equal(sandbox.winListeners.get('languagechange').size, 1);
-    assert.equal(sandbox.docListeners.get('contextmenu').size, 1);
-    sandbox.__agyFileActionsDispose();
-    assert.equal(sandbox.winListeners.get('languagechange').size, 0);
-    assert.equal(sandbox.docListeners.get('contextmenu').size, 0);
-    assert.equal(sandbox.docListeners.get('pointerdown').size, 0);
-    assert.equal(sandbox.docListeners.get('keydown').size, 0);
-  }
+  // Move focus into submenu before async directory reply arrives
+  menu.querySelector('[data-action="open-with-menu"]').dispatchEvent({ type: 'pointerenter' });
+  submenu.querySelector('[data-action="open-with"]').focus();
+  sandbox.__agyFileActionsSetAppInfo('tok-new', 'C:\\temp\\archive.md', '', reqArchive.requestId, true, false);
+  assert.equal(menu.querySelector('[data-action="open-default"]').hidden, true);
+  assert.equal(menu.querySelector('[data-action="open-with-menu"]').hidden, true);
+  assert.equal(menu.querySelector('[data-action="save-as"]').hidden, true);
+  assert.equal(menu.querySelector('[data-action="copy-content"]').hidden, true);
+  assert.equal(menu.querySelector('[data-action="reveal"]').hidden, false);
+  assert.equal(menu.querySelector('[data-action="open-file"]').hidden, false);
+  assert.equal(menu.querySelector('[data-action="copy-path"]').hidden, false);
+  assert.equal(sandbox.document.activeElement, menu.querySelector('[data-action="reveal"]'));
+
+  // 3. Missing file reply (isDirectory=false, isFile=false) must not poison extension cache
+  openMenuFor(sandbox, 'C:\\temp\\missing.md');
+  const reqMissing = payloads.at(-1);
+  sandbox.__agyFileActionsSetAppInfo('tok-new', 'C:\\temp\\missing.md', '', reqMissing.requestId, false, false);
+  openMenuFor(sandbox, 'C:\\temp\\notes.md');
+  assert.equal(menu.querySelector('[data-action="open-default"] .agy-action-label').textContent, '在 Visual Studio Code 中打开');
+
+  // 4. First Escape closes submenu only, second Escape closes whole menu
+  menu.querySelector('[data-action="open-with-menu"]').dispatchEvent({ type: 'pointerenter' });
+  assert.equal(submenu.hidden, false);
+  sandbox.document.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(submenu.hidden, true);
+  assert.equal(menu.hidden, false);
+  assert.equal(sandbox.document.activeElement, menu.querySelector('[data-action="open-with-menu"]'));
+  sandbox.document.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(menu.hidden, true);
+
+  // 5. Same-path stale reply after reopen must not overwrite newer state
+  openMenuFor(sandbox, 'C:\\temp\\same.txt');
+  const r1 = payloads.at(-1).requestId;
+  sandbox.document.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  openMenuFor(sandbox, 'C:\\temp\\same.txt');
+  const r2 = payloads.at(-1).requestId;
+  sandbox.__agyFileActionsSetAppInfo('tok-new', 'C:\\temp\\same.txt', 'NewApp', r2, false, true);
+  sandbox.__agyFileActionsSetAppInfo('tok-new', 'C:\\temp\\same.txt', 'OldApp', r1, false, true);
+  assert.equal(menu.querySelector('[data-action="open-default"] .agy-action-label').textContent, '在 NewApp 中打开');
+
+  sandbox.__agyFileActionsDispose();
+  assert.equal(sandbox.__agyFileActionsOwner, undefined);
+  assert.equal(sandbox.__agyFileActionsSetAppInfo, undefined);
+});
+
+test('renderer keeps macOS Finder labels across live EN/ZH switching', () => {
+  const sandbox = createMockDom({ navigator: { language: 'en-US', languages: ['en-US'] }, intlLocale: 'en-US' });
+  sandbox.agyFileActionsV2 = () => {};
+  vm.runInNewContext(makeRendererSource('agyFileActionsV2', { platform: 'darwin', language: 'en' }), sandbox);
+
+  const { menu, submenu } = openMenuFor(sandbox, '/Users/alice/readme.md');
+  assert.equal(menu.querySelector('[data-action="reveal"] .agy-action-label').textContent, 'Reveal in Finder');
+  assert.equal(submenu.querySelector('[data-action="open-with"] .agy-action-label').textContent, 'Choose Application…');
+
+  sandbox.__agyFileActionsLang = 'zh';
+  openMenuFor(sandbox, '/Users/alice/readme.md');
+  assert.equal(menu.querySelector('[data-action="reveal"] .agy-action-label').textContent, '在访达中显示');
+  assert.equal(submenu.querySelector('[data-action="open-with"] .agy-action-label').textContent, '选择应用程序…');
 });

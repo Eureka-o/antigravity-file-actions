@@ -1,8 +1,12 @@
 import { TEXT_EXTENSIONS } from './actions.mjs';
-import { MESSAGES, normalizeLanguage } from './i18n.mjs';
+import { formatOpenDefaultLabel, getLocalizedMessages, normalizeLanguage } from './i18n.mjs';
 
-export function extractFilePath({ attributes = [], href = '', text = '', signature = '' } = {}) {
-  const cleanPath = value => {
+export function extractFilePath({ attributes = [], href = '', text = '', signature = '' } = {}, platform = 'win32') {
+  const isDarwin = platform === 'darwin';
+  const isFileSignature = /file|artifact|attachment|output|download/i.test(signature);
+  const darwinTextRoot = /^\/(?:Users|Volumes|Applications|tmp|var|private|opt)(?:\/|$)/;
+
+  const cleanStructuredPath = value => {
     if (typeof value !== 'string') return '';
     let candidate = value.trim();
     if (!candidate) return '';
@@ -10,6 +14,12 @@ export function extractFilePath({ attributes = [], href = '', text = '', signatu
       try {
         const url = new URL(candidate);
         if (url.protocol !== 'file:') return '';
+        if (isDarwin) {
+          if (url.hostname && url.hostname !== 'localhost') return '';
+          const decoded = decodeURIComponent(url.pathname);
+          if (!decoded.startsWith('/') || /[\0\r\n]/.test(decoded)) return '';
+          return decoded;
+        }
         const pathname = decodeURIComponent(url.pathname).replaceAll('/', '\\');
         candidate = url.hostname && url.hostname !== 'localhost'
           ? `\\\\${url.hostname}${pathname}`
@@ -18,25 +28,67 @@ export function extractFilePath({ attributes = [], href = '', text = '', signatu
         return '';
       }
     }
-    if (!/^(?:[A-Za-z]:[\\/]|\\\\)/.test(candidate) || /[\0\r\n"]/.test(candidate)) return '';
-    return candidate.replace(/[),.;:]+$/, '');
+    if (isDarwin) {
+      if (!candidate.startsWith('/') || /[\0\r\n]/.test(candidate)) return '';
+      return candidate;
+    }
+    if (!/^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(candidate) || /[\0\r\n"]/.test(candidate)) return '';
+    return candidate;
   };
 
-  const path = attributes.map(cleanPath).find(Boolean) || cleanPath(href);
-  if (path) return path;
-  if (!/file|artifact|attachment|output|download/i.test(signature)) return '';
-  const match = String(text || '').match(/(?:[A-Za-z]:[\\/][^<>"\r\n]+|\\\\[^<>"\r\n]+)/);
-  return cleanPath(match?.[0] || '');
+  const cleanFallbackPath = value => {
+    const cleaned = cleanStructuredPath(value);
+    if (!cleaned) return '';
+    if (isDarwin && !darwinTextRoot.test(cleaned)) return '';
+    return cleaned.replace(/[),.;:]+$/, '');
+  };
+
+  const fromAttrs = attributes.map(cleanStructuredPath).find(Boolean);
+  if (fromAttrs) return fromAttrs;
+
+  if (typeof href === 'string' && href.trim()) {
+    const trimmedHref = href.trim();
+    if (trimmedHref.startsWith('file:')) {
+      const fileHref = cleanStructuredPath(trimmedHref);
+      if (fileHref) return fileHref;
+    } else if (isFileSignature) {
+      const bareHref = cleanStructuredPath(trimmedHref);
+      if (bareHref && (!isDarwin || darwinTextRoot.test(bareHref))) return bareHref;
+    }
+  }
+
+  if (!isFileSignature) return '';
+  const sourceText = String(text || '');
+  if (isDarwin) {
+    const trimmedText = sourceText.trim();
+    if (darwinTextRoot.test(trimmedText) && !/[\0\r\n]/.test(trimmedText)) {
+      return cleanFallbackPath(trimmedText);
+    }
+    const posixMatch = sourceText.match(/(?:^|[\s"'`(])(\/(?:Users|Volumes|Applications|tmp|var|private|opt)\/[^\r\n<>"'`)]+)/);
+    return posixMatch ? cleanFallbackPath(posixMatch[1]) : '';
+  }
+
+  const winMatch = sourceText.match(/(?:^|[\s"'`(])((?:[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+)[^<>"\r\n]*)/);
+  return winMatch ? cleanFallbackPath(winMatch[1]) : '';
 }
 
-function installFileActions(binding, extractPath, textExts, messages, normalizeLang, initialLang) {
+function installFileActions(binding, extractPath, textExts, messages, normalizeLang, formatOpenDefault, initialLang, platform, owner) {
+  const isNewerOwner = (candidate, current) => {
+    if (!candidate || typeof candidate !== 'object' || !current) return false;
+    if (candidate.startedAt !== current.startedAt) return candidate.startedAt > current.startedAt;
+    return candidate.pid > current.pid;
+  };
+  if (owner && isNewerOwner(window.__agyFileActionsOwner, owner)) return;
   window.__agyFileActionsDispose?.();
+  if (owner) window.__agyFileActionsOwner = owner;
 
+  const ownerToken = owner?.token || '';
   const styleId = 'agy-file-actions-style';
   const menuId = 'agy-file-actions-menu';
   const submenuId = 'agy-file-actions-submenu';
   const toastId = 'agy-file-actions-toast';
   const textExtSet = new Set(textExts);
+  const darwinTextRoot = /^\/(?:Users|Volumes|Applications|tmp|var|private|opt)(?:\/|$)/;
 
   let active = null;
   let menu = null;
@@ -48,6 +100,56 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
   let lastContextTarget = null;
   let submenuTrigger = null;
   let currentLanguage = 'en';
+  let activeAppName = '';
+  let activeIsDirectory = false;
+  let nextAppRequestId = 0;
+  let activeAppRequestId = 0;
+  const appNameCache = new Map();
+  const dirCache = new Map();
+  const pendingMeta = new Map();
+
+  const extractExt = path => {
+    const cleaned = String(path || '').replace(/[\\/]+$/, '');
+    const base = cleaned.split(/[\\/]/).pop() || '';
+    const dot = base.lastIndexOf('.');
+    return dot > 0 && dot < base.length - 1 ? base.slice(dot + 1).toLowerCase() : '';
+  };
+
+  const cacheKeyForPath = path => {
+    const ext = extractExt(path);
+    if (!ext) return '';
+    const dotted = `.${ext}`;
+    return /^\.[a-z0-9_+-]{1,32}$/.test(dotted) ? dotted : '';
+  };
+
+  const applyTargetVisibility = () => {
+    if (!menu) return;
+    const hideForDir = activeIsDirectory === true;
+    const focused = document.activeElement;
+    let lostFocus = false;
+    for (const action of ['open-default', 'open-with-menu', 'save-as', 'copy-content']) {
+      const btn = menu.querySelector(`[data-action="${action}"]`);
+      if (!btn) continue;
+      btn.hidden = hideForDir;
+      if (hideForDir && (focused === btn || (action === 'open-with-menu' && submenu?.contains(focused)))) {
+        lostFocus = true;
+      }
+    }
+    if (hideForDir) hideSubmenu();
+    if (lostFocus) {
+      [...menu.querySelectorAll('[role="menuitem"]:not(:disabled)')].find(el => !el.hidden)?.focus({ preventScroll: true });
+    }
+  };
+
+  const updateOpenDefaultLabel = () => {
+    if (!menu) return;
+    const button = menu.querySelector('[data-action="open-default"]');
+    const el = button?.querySelector('.agy-action-label');
+    if (!button || !el) return;
+    const label = formatOpenDefault(currentLanguage, activeAppName, messages);
+    el.textContent = label;
+    button.title = activeAppName ? label : '';
+  };
 
   const resolveLanguage = () => {
     const override = normalizeLang(window.__agyFileActionsLang);
@@ -79,7 +181,7 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
       const labels = {
         reveal: t.reveal,
         'open-file': t.openFile,
-        'open-default': t.openDefault,
+        'open-default': formatOpenDefault(currentLanguage, activeAppName, messages),
         'open-with-menu': t.openWith,
         'save-as': t.saveAs,
         'copy-path': t.copyPath,
@@ -89,6 +191,8 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
         const el = menu.querySelector(`[data-action="${action}"] .agy-action-label`);
         if (el) el.textContent = label;
       }
+      const openDefaultButton = menu.querySelector('[data-action="open-default"]');
+      if (openDefaultButton) openDefaultButton.title = activeAppName ? labels['open-default'] : '';
       if (active) {
         const contentAction = menu.querySelector('[data-action="copy-content"]');
         if (contentAction) {
@@ -172,12 +276,14 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
           --agy-fa-sep: var(--border, rgba(255, 255, 255, 0.07));
         }
       }
-      #${menuId}[hidden], #${submenuId}[hidden] {
+      #${menuId}[hidden], #${submenuId}[hidden],
+      #${menuId} [role="menuitem"][hidden],
+      #${submenuId} [role="menuitem"][hidden] {
         display: none !important;
       }
       #${menuId} {
         min-width: 232px;
-        max-width: 284px;
+        max-width: 312px;
       }
       #${submenuId} {
         min-width: 196px;
@@ -368,9 +474,13 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
       ].join(' ');
       const attributes = ['data-path', 'data-filepath', 'data-file-path', 'data-uri', 'data-file-uri', 'data-resource-uri', 'data-filename']
         .map(attribute => current.getAttribute(attribute));
-      const path = extractPath({ attributes, href: current.getAttribute('href'), text: current.textContent, signature })
-        || extractPath({ attributes: [current.getAttribute('title')] });
-      if (path) return path;
+      const direct = extractPath({ attributes, href: current.getAttribute('href'), text: current.textContent, signature }, platform);
+      if (direct) return direct;
+      const title = current.getAttribute('title');
+      if (title && (platform !== 'darwin' || title.trim().startsWith('file:') || darwinTextRoot.test(title.trim()))) {
+        const fromTitle = extractPath({ attributes: [title] }, platform);
+        if (fromTitle) return fromTitle;
+      }
     }
     return '';
   };
@@ -411,7 +521,9 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
     const mappedAction = action === 'open-file' ? 'open-default' : action;
     const lang = currentLanguage || resolveLanguage();
     const t = messages[lang] || messages.en;
-    const payload = JSON.stringify({ action: mappedAction, path: active, language: lang });
+    const payload = JSON.stringify(ownerToken
+      ? { action: mappedAction, path: active, language: lang, owner: ownerToken }
+      : { action: mappedAction, path: active, language: lang });
     try { window[binding](payload); } catch {}
     if (mappedAction === 'copy-path') showToast(t.toastPathCopied);
     else if (mappedAction === 'copy-content') showToast(t.toastContentCopied);
@@ -436,16 +548,16 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
   };
 
   const handleMenuKeyDown = event => {
-    const owner = event.target.closest('[role="menu"]');
-    if (!owner) return;
-    const items = [...owner.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+    const container = event.target.closest('[role="menu"]');
+    if (!container) return;
+    const items = [...container.querySelectorAll('[role="menuitem"]:not(:disabled)')].filter(el => !el.hidden);
     if (!items.length) return;
     const current = items.indexOf(document.activeElement);
     if (event.key === 'Escape') {
       event.preventDefault();
-      if (owner === submenu) {
+      if (container === submenu) {
         hideSubmenu();
-        submenuTrigger?.focus();
+        submenuTrigger?.focus?.({ preventScroll: true });
       } else {
         hideMenu(true);
       }
@@ -464,7 +576,7 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
       event.preventDefault();
       showSubmenu();
       submenu?.querySelector('[role="menuitem"]:not(:disabled)')?.focus();
-    } else if (event.key === 'ArrowLeft' && owner === submenu) {
+    } else if (event.key === 'ArrowLeft' && container === submenu) {
       event.preventDefault();
       hideSubmenu();
       submenuTrigger?.focus();
@@ -521,11 +633,7 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
     return menu;
   };
 
-  const isTextPath = path => {
-    const base = String(path || '').split(/[\\/]/).pop() || '';
-    const dot = base.lastIndexOf('.');
-    return dot > 0 && textExtSet.has(base.slice(dot + 1).toLowerCase());
-  };
+  const isTextPath = path => textExtSet.has(extractExt(path));
 
   const showSubmenu = () => {
     if (!menu || !submenu) return;
@@ -564,21 +672,63 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
     menu.classList.remove('agy-fa-open');
     active = null;
     activeElement = null;
+    activeAppName = '';
+    activeIsDirectory = false;
+    activeAppRequestId = 0;
     if (restoreFocus) lastContextTarget?.focus?.({ preventScroll: true });
+  };
+
+  const requestDefaultApp = path => {
+    const now = Date.now();
+    const cachedDir = dirCache.get(path);
+    const hasFreshDir = Boolean(cachedDir && now - cachedDir.at < 60000);
+    if (hasFreshDir) {
+      activeIsDirectory = cachedDir.value;
+      if (activeIsDirectory) {
+        activeAppName = '';
+        activeAppRequestId = 0;
+        return;
+      }
+      const extKey = cacheKeyForPath(path);
+      const cachedApp = extKey ? appNameCache.get(extKey) : null;
+      if (cachedApp && now - cachedApp.at < 60000) {
+        activeAppName = cachedApp.name;
+        activeAppRequestId = 0;
+        return;
+      }
+    } else {
+      activeIsDirectory = false;
+    }
+
+    // Only skip IPC when the exact path has fresh directory/file metadata.
+    activeAppName = '';
+    const requestId = ++nextAppRequestId;
+    activeAppRequestId = requestId;
+    pendingMeta.set(requestId, path);
+    if (pendingMeta.size > 64) {
+      const oldest = pendingMeta.keys().next().value;
+      pendingMeta.delete(oldest);
+    }
+    const payload = ownerToken
+      ? { action: 'resolve-default-app', path, requestId, owner: ownerToken }
+      : { action: 'resolve-default-app', path, requestId };
+    try {
+      window[binding](JSON.stringify(payload));
+    } catch {}
   };
 
   const showMenu = (event, path) => {
     const target = ensureMenu();
     submenuTrigger = target.querySelector('[data-action="open-with-menu"]');
     active = path;
+    requestDefaultApp(path);
 
     const t = applyLanguage(resolveLanguage());
     const scheme = detectColorScheme();
     target.style.colorScheme = scheme;
 
-    const baseName = path.split(/[\\/]/).filter(Boolean).pop() || path;
-    const dot = baseName.lastIndexOf('.');
-    const ext = dot > 0 ? baseName.slice(dot + 1).slice(0, 8) : '';
+    const baseName = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || path;
+    const ext = extractExt(path).slice(0, 8);
     const head = target.querySelector('.agy-fa-head');
     const nameEl = target.querySelector('.agy-fa-head-name');
     const extEl = target.querySelector('.agy-fa-head-ext');
@@ -602,6 +752,7 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
     lastContextTarget = activeElement || targetEl;
 
     hideSubmenu();
+    applyTargetVisibility();
     target.classList.remove('agy-fa-open');
     target.hidden = false;
     target.style.left = '0px';
@@ -610,7 +761,7 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
     target.style.left = `${Math.max(6, Math.min(event.clientX, window.innerWidth - rect.width - 8))}px`;
     target.style.top = `${Math.max(6, Math.min(event.clientY, window.innerHeight - rect.height - 8))}px`;
     target.classList.add('agy-fa-open');
-    target.querySelector('[role="menuitem"]')?.focus({ preventScroll: true });
+    [...target.querySelectorAll('[role="menuitem"]:not(:disabled)')].find(el => !el.hidden)?.focus({ preventScroll: true });
   };
 
   const onContextMenu = event => {
@@ -625,7 +776,15 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
     if (!menu.contains(event.target) && !submenu?.contains(event.target)) hideMenu();
   };
   const onKeyDown = event => {
-    if (event.key === 'Escape' && menu && !menu.hidden) hideMenu(true);
+    if (event.key !== 'Escape' || !menu || menu.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (submenu && !submenu.hidden) {
+      hideSubmenu();
+      submenuTrigger?.focus?.({ preventScroll: true });
+    } else {
+      hideMenu(true);
+    }
   };
   const onLanguageChange = () => {
     applyLanguage(resolveLanguage());
@@ -635,6 +794,29 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
   document.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('keydown', onKeyDown, true);
   window.addEventListener?.('languagechange', onLanguageChange);
+
+  window.__agyFileActionsSetAppInfo = (replyOwner, path, appName, requestId, isDirectory = false, isFile = true) => {
+    if (ownerToken && replyOwner !== ownerToken) return;
+    if (!Number.isSafeInteger(requestId) || requestId <= 0) return;
+    if (typeof path !== 'string' || !path || pendingMeta.get(requestId) !== path) return;
+    pendingMeta.delete(requestId);
+    const isDir = isDirectory === true;
+    const isRegularFile = isFile === true;
+    // Never cache missing or non-file/non-directory targets to avoid poisoning extension lookups.
+    if (!isDir && !isRegularFile) return;
+    const extKey = cacheKeyForPath(path);
+    const cleaned = typeof appName === 'string' ? appName.trim() : '';
+    const now = Date.now();
+    dirCache.set(path, { value: isDir, at: now });
+    if (extKey && !isDir) appNameCache.set(extKey, { name: cleaned, at: now });
+    if (!menu || menu.hidden) return;
+    if (active === path && requestId === activeAppRequestId) {
+      activeIsDirectory = isDir;
+      activeAppName = isDir ? '' : cleaned;
+      applyTargetVisibility();
+      updateOpenDefaultLabel();
+    }
+  };
 
   window.__agyFileActionsDispose = () => {
     cancelSubmenuClose();
@@ -654,9 +836,18 @@ function installFileActions(binding, extractPath, textExts, messages, normalizeL
     activeElement = null;
     lastContextTarget = null;
     submenuTrigger = null;
+    activeAppName = '';
+    activeIsDirectory = false;
+    activeAppRequestId = 0;
+    appNameCache.clear();
+    dirCache.clear();
+    pendingMeta.clear();
+    delete window.__agyFileActionsSetAppInfo;
+    if (ownerToken && window.__agyFileActionsOwner?.token === ownerToken) delete window.__agyFileActionsOwner;
   };
 }
 
-export function makeRendererSource(binding, { language = '' } = {}) {
-  return `(${installFileActions.toString()})(${JSON.stringify(binding)},(${extractFilePath.toString()}),${JSON.stringify([...TEXT_EXTENSIONS])},${JSON.stringify(MESSAGES)},(${normalizeLanguage.toString()}),${JSON.stringify(language)});`;
+export function makeRendererSource(binding, { language = '', platform = 'win32', owner = null } = {}) {
+  const dict = getLocalizedMessages({ platform });
+  return `(${installFileActions.toString()})(${JSON.stringify(binding)},(${extractFilePath.toString()}),${JSON.stringify([...TEXT_EXTENSIONS])},${JSON.stringify(dict)},(${normalizeLanguage.toString()}),(${formatOpenDefaultLabel.toString()}),${JSON.stringify(language)},${JSON.stringify(platform)},${JSON.stringify(owner)});`;
 }

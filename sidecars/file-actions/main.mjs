@@ -1,15 +1,48 @@
+import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { makeRendererSource } from './source.mjs';
-import { runAction } from './actions.mjs';
+import { isSupportedPlatform, resolveTargetMeta, runAction } from './actions.mjs';
 import { detectSystemLanguage } from './i18n.mjs';
 
-const BINDING = 'agyFileActionsV1';
+const BINDING = 'agyFileActionsV2';
+const PLATFORM = process.platform;
+const OWNER = {
+  startedAt: Date.now(),
+  pid: process.pid,
+  token: randomBytes(8).toString('hex'),
+};
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const ALLOWED_ACTIONS = new Set([
+  'reveal',
+  'open-default',
+  'open-with',
+  'save-as',
+  'copy-path',
+  'copy-content',
+  'resolve-default-app',
+]);
+
+function isNewerOwner(candidate, current) {
+  if (!candidate || typeof candidate !== 'object') return false;
+  if (candidate.startedAt !== current.startedAt) return candidate.startedAt > current.startedAt;
+  return candidate.pid > current.pid;
+}
+
+function defaultProfileDir(platform) {
+  if (platform === 'darwin') {
+    return join(homedir(), 'Library', 'Application Support', 'Antigravity');
+  }
+  if (platform === 'win32') {
+    return join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'Antigravity');
+  }
+  return '';
+}
+
 const profile = process.env.AG_PULSE_PROFILE
   || process.env.ANTIGRAVITY_PROFILE
-  || join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'Antigravity');
+  || defaultProfileDir(PLATFORM);
 
 function validTarget(target, port) {
   try {
@@ -93,21 +126,52 @@ class CdpConnection {
 }
 
 async function attach(target) {
-  const systemLanguage = await detectSystemLanguage();
+  const systemLanguage = await detectSystemLanguage({ platform: PLATFORM });
   const connection = new CdpConnection(target.webSocketDebuggerUrl, message => {
     if (message.method !== 'Runtime.bindingCalled' || message.params?.name !== BINDING
       || typeof message.params?.payload !== 'string' || message.params.payload.length > 4096) return;
     try {
       const input = JSON.parse(message.params.payload);
-      runAction(input.action, input.path, { language: input.language || systemLanguage });
+      if (!input || input.owner !== OWNER.token) return;
+      if (!ALLOWED_ACTIONS.has(input.action)) return;
+      if (typeof input.path !== 'string' || !input.path || input.path.length > 4096) return;
+      if (input.action === 'resolve-default-app') {
+        if (!Number.isSafeInteger(input.requestId) || input.requestId <= 0) return;
+        const reqPath = input.path;
+        const requestId = input.requestId;
+        resolveTargetMeta(reqPath, { platform: PLATFORM }).then(meta => {
+          if (connection.closed || superseded) return;
+          const expr = `window.__agyFileActionsSetAppInfo?.(${JSON.stringify(OWNER.token)},${JSON.stringify(reqPath)},${JSON.stringify(meta.appName)},${JSON.stringify(requestId)},${JSON.stringify(meta.isDirectory)},${JSON.stringify(meta.isFile)})`;
+          connection.command('Runtime.evaluate', { expression: expr }).catch(() => {});
+        }).catch(() => {});
+        return;
+      }
+      void runAction(input.action, input.path, {
+        platform: PLATFORM,
+        language: input.language || systemLanguage,
+      }).catch(error => {
+        console.error(`[file-actions] action failed: ${error?.name || 'Error'}`);
+      });
     } catch (error) { console.error(`[file-actions] action payload failed: ${error.name}`); }
   });
   try {
     await connection.open();
     await connection.command('Page.enable');
     await connection.command('Runtime.enable');
+    const existing = await connection.command('Runtime.evaluate', {
+      expression: 'window.__agyFileActionsOwner || null',
+      returnByValue: true,
+    });
+    if (isNewerOwner(existing.result?.value, OWNER)) {
+      connection.close();
+      return 'superseded';
+    }
     await connection.command('Runtime.addBinding', { name: BINDING });
-    const source = makeRendererSource(BINDING, { language: systemLanguage });
+    const source = makeRendererSource(BINDING, {
+      language: systemLanguage,
+      platform: PLATFORM,
+      owner: OWNER,
+    });
     const script = await connection.command('Page.addScriptToEvaluateOnNewDocument', { source });
     connection.scriptId = script.identifier;
     connection.source = source;
@@ -123,33 +187,57 @@ async function attach(target) {
 
 async function ensureInjected(connection) {
   const probe = await connection.command('Runtime.evaluate', {
-    expression: `typeof window.__agyFileActionsDispose === 'function' && typeof window[${JSON.stringify(BINDING)}] === 'function'`,
+    expression: `({ installed: typeof window.__agyFileActionsDispose === 'function' && typeof window.__agyFileActionsSetAppInfo === 'function' && typeof window[${JSON.stringify(BINDING)}] === 'function', owner: window.__agyFileActionsOwner || null })`,
     returnByValue: true,
   });
-  if (probe.result?.value === true) return;
+  const state = probe.result?.value;
+  if (isNewerOwner(state?.owner, OWNER)) return 'superseded';
+  if (state?.installed && state?.owner?.token === OWNER.token) return 'ok';
   await connection.command('Runtime.addBinding', { name: BINDING });
   const evalResult = await connection.command('Runtime.evaluate', { expression: connection.source });
   if (evalResult.exceptionDetails) throw new Error('Renderer recovery evaluation failed');
+  return 'ok';
 }
 
 async function detach(connection) {
-  try { await connection.command('Runtime.evaluate', { expression: 'window.__agyFileActionsDispose?.()' }); } catch {}
+  try {
+    const res = await connection.command('Runtime.evaluate', {
+      expression: `(() => { const own = window.__agyFileActionsOwner?.token === ${JSON.stringify(OWNER.token)}; if (own) window.__agyFileActionsDispose?.(); return own; })()`,
+      returnByValue: true,
+    });
+    if (res.result?.value) {
+      await connection.command('Runtime.removeBinding', { name: BINDING });
+    }
+  } catch {}
   try { await connection.command('Page.removeScriptToEvaluateOnNewDocument', { identifier: connection.scriptId }); } catch {}
-  try { await connection.command('Runtime.removeBinding', { name: BINDING }); } catch {}
   connection.close();
 }
 
 const sessions = new Map();
 let stopping = false;
+let superseded = false;
 let ticking = false;
-let warnedMissingPort = false;
+let lastPortWarning = '';
+let timer = null;
+
+async function parkSuperseded() {
+  if (superseded) return;
+  superseded = true;
+  if (timer) clearInterval(timer);
+  timer = null;
+  // Stay idle instead of exiting so restart_policy: "always" does not respawn a restart loop.
+  for (const connection of sessions.values()) await detach(connection);
+  sessions.clear();
+  console.info('[file-actions] superseded by newer sidecar instance; idling');
+}
 
 async function tick() {
-  if (stopping || ticking) return;
+  if (stopping || superseded || ticking) return;
   ticking = true;
+  let becameSuperseded = false;
   try {
     const { targets } = await discoverTargets();
-    warnedMissingPort = false;
+    lastPortWarning = '';
     const active = new Set(targets.map(target => target.webSocketDebuggerUrl));
     for (const [url, connection] of sessions) {
       if (!active.has(url) || connection.closed) {
@@ -159,34 +247,48 @@ async function tick() {
     }
     for (const target of targets) {
       if (!sessions.has(target.webSocketDebuggerUrl)) {
-        try { sessions.set(target.webSocketDebuggerUrl, await attach(target)); } catch {}
+        try {
+          const attached = await attach(target);
+          if (attached === 'superseded') {
+            becameSuperseded = true;
+            break;
+          }
+          sessions.set(target.webSocketDebuggerUrl, attached);
+        } catch {}
       }
     }
-    for (const [url, connection] of sessions) {
-      try {
-        await ensureInjected(connection);
-      } catch {
-        await detach(connection);
-        sessions.delete(url);
+    if (!becameSuperseded) {
+      for (const [url, connection] of sessions) {
+        try {
+          if ((await ensureInjected(connection)) === 'superseded') {
+            becameSuperseded = true;
+            break;
+          }
+        } catch {
+          await detach(connection);
+          sessions.delete(url);
+        }
       }
     }
   } catch (error) {
-    if (!warnedMissingPort && error?.code === 'ENOENT') {
-      warnedMissingPort = true;
-      console.warn('[file-actions] waiting for DevToolsActivePort (launch Antigravity with --remote-debugging-port=0 --remote-debugging-address=127.0.0.1)');
+    const kind = error?.code === 'ENOENT' ? 'missing' : 'unreachable';
+    if (lastPortWarning !== kind) {
+      lastPortWarning = kind;
+      console.warn(kind === 'missing'
+        ? '[file-actions] waiting for DevToolsActivePort (launch Antigravity with --remote-debugging-port=0 --remote-debugging-address=127.0.0.1)'
+        : `[file-actions] DevToolsActivePort unreachable (${error?.message || 'unknown error'})`);
     }
   } finally {
     ticking = false;
+    if (becameSuperseded) void parkSuperseded();
   }
 }
-
-const timer = setInterval(() => void tick(), 3000);
-void tick();
 
 async function shutdown() {
   if (stopping) return;
   stopping = true;
-  clearInterval(timer);
+  if (timer) clearInterval(timer);
+  timer = null;
   for (const connection of sessions.values()) await detach(connection);
   sessions.clear();
   process.exit(0);
@@ -194,3 +296,10 @@ async function shutdown() {
 
 process.once('SIGTERM', () => void shutdown());
 process.once('SIGINT', () => void shutdown());
+
+if (!isSupportedPlatform(PLATFORM) || !profile) {
+  console.warn(`[file-actions] unsupported platform (${PLATFORM}); idling without injection`);
+} else {
+  timer = setInterval(() => void tick(), 3000);
+  void tick();
+}
